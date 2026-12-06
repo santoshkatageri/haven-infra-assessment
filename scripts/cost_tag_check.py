@@ -45,6 +45,30 @@ class Violation:
     reason: str
 
 
+@dataclass(frozen=True)
+class PlanResult:
+    plan_sha256: str
+    checked: int
+    violations: list[Violation]
+
+    @property
+    def passed(self) -> bool:
+        return not self.violations
+
+
+def evaluate(raw: bytes) -> PlanResult:
+    """
+    Check the bytes of a `terraform show -json` plan. Shared by the CLI and the MCP tool.
+    Raises PlanError if the bytes aren't a valid plan.
+    """
+    try:
+        plan = json.loads(raw)
+    except ValueError as e:  # json.JSONDecodeError and UnicodeDecodeError are ValueErrors
+        raise PlanError(f"not valid JSON: {e}") from e
+    violations, checked = _evaluate(plan)
+    return PlanResult(hashlib.sha256(raw).hexdigest(), checked, violations)
+
+
 def find_violations(plan: dict) -> list[Violation]:
     """
     Every taggable create/update resource whose effective tags lack a usable
@@ -70,22 +94,21 @@ def check_plan(plan_path: str) -> int:
         return EXIT_INVALID_PLAN
 
     try:
-        plan = json.loads(raw)
-        violations, checked = _evaluate(plan)
-    except (ValueError, PlanError) as e:  # json.JSONDecodeError is a ValueError
+        result = evaluate(raw)
+    except PlanError as e:
         print(f"cost_tag_check: invalid plan {plan_path}: {e}", file=sys.stderr)
         return EXIT_INVALID_PLAN
 
     # Idempotency key: the SHA-256 of the plan file's bytes. Same bytes -> same findings.
-    print(f"cost_tag_check plan={plan_path} plan_sha256={hashlib.sha256(raw).hexdigest()}")
-    for v in violations:
+    print(f"cost_tag_check plan={plan_path} plan_sha256={result.plan_sha256}")
+    for v in result.violations:
         print(f"FAIL {v.address} ({v.reason})")
 
-    if violations:
-        print(f"FAIL: {len(violations)} of {checked} taggable create/update resource(s) "
-              f"missing a valid {TAG} tag")
+    if result.violations:
+        print(f"FAIL: {len(result.violations)} of {result.checked} taggable create/update "
+              f"resource(s) missing a valid {TAG} tag")
         return EXIT_VIOLATIONS
-    print(f"PASS: all {checked} taggable create/update resource(s) carry {TAG}")
+    print(f"PASS: all {result.checked} taggable create/update resource(s) carry {TAG}")
     return EXIT_PASS
 
 
